@@ -2010,6 +2010,49 @@ def get_cpu_metadata():
 
 
 #-------------------------------------------------------------------------------
+def is_valid_hardware_mac(mac):
+    if not isinstance(mac, str):
+        return False
+    valid_format = re.fullmatch(
+        r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}|(?:[0-9a-f]{2}-){5}[0-9a-f]{2}',
+        mac,
+        re.I,
+    )
+    return bool(valid_format) and mac.replace('-', ':').lower() != '00:00:00:00:00:00'
+
+
+#-------------------------------------------------------------------------------
+def get_local_interface_identity():
+    try:
+        route = subprocess.run(['ip', '-o', 'route', 'get', '1'], capture_output=True, text=True)
+    except OSError:
+        return '', ''
+
+    if route.returncode != 0:
+        return '', ''
+
+    route_line = route.stdout.splitlines()[0] if route.stdout else ''
+    interface = re.search(r'(?:^|\s)dev\s+(\S+)', route_line)
+    source = re.search(r'(?:^|\s)src\s+(\S+)', route_line)
+    if not interface or not source:
+        return '', ''
+
+    try:
+        local_ip = str(ipaddress.IPv4Address(source.group(1)))
+    except ipaddress.AddressValueError:
+        return '', ''
+
+    try:
+        local_mac = (Path('/sys/class/net') / interface.group(1) / 'address').read_text(encoding='ascii').strip().lower()
+    except OSError:
+        return '', local_ip
+
+    if not is_valid_hardware_mac(local_mac):
+        return '', local_ip
+    return local_mac, local_ip
+
+
+#-------------------------------------------------------------------------------
 def save_scanned_devices(p_internet_detection, p_arpscan_devices, p_fritzbox_network, p_mikrotik_network, p_unifi_network, p_openwrt_network, p_asuswrt_network, p_pihole_network, p_pihole_dhcp, p_pfsense_network, p_opnsense_network, p_adguard_network):
 
     all_devices = []
@@ -2101,26 +2144,30 @@ def save_scanned_devices(p_internet_detection, p_arpscan_devices, p_fritzbox_net
                 }
                 all_devices.append(device_data)
 
-    # Get Satellite MAC
-    local_mac_cmd = ["/sbin/ifconfig `ip -o route get 1 | sed 's/^.*dev \\([^ ]*\\).*$/\\1/;q'` | grep ether | awk '{print $2}'"]
-    local_mac = subprocess.Popen (local_mac_cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).communicate()[0].decode().strip()
-
-    # Get Satellite IP
-    local_ip_cmd = ["ip -o route get 1 | sed 's/^.*src \\([^ ]*\\).*$/\\1/;q'"]
-    local_ip = subprocess.Popen (local_ip_cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).communicate()[0].decode().strip()
-
+    local_mac, local_ip = get_local_interface_identity()
     local_hostname = socket.gethostname()
 
-    # Insert local data
-    device_data = {
-        'cur_MAC': local_mac.lower(),
-        'cur_IP': local_ip,
-        'cur_hostname': 'Satellite - ' + local_hostname,
-        'cur_Vendor': 'unknown',
-        'cur_ScanMethod': 'local',
-        'cur_SatelliteID': SATELLITE_TOKEN
-    }
-    all_devices.append(device_data)
+    if local_mac and local_ip:
+        all_devices.append({
+            'cur_MAC': local_mac,
+            'cur_IP': local_ip,
+            'cur_hostname': 'Satellite - ' + local_hostname,
+            'cur_Vendor': 'unknown',
+            'cur_ScanMethod': 'local',
+            'cur_SatelliteID': SATELLITE_TOKEN
+        })
+    else:
+        print('    Local interface unavailable; omitting local device from scan')
+
+    valid_devices = []
+    for device in all_devices:
+        mac = device.get('cur_MAC') or device.get('cur_hwaddr')
+        if (device.get('cur_ScanMethod') == 'Internet Check' and mac == 'Internet - ' + SATELLITE_TOKEN) \
+                or is_valid_hardware_mac(mac):
+            valid_devices.append(device)
+    if len(valid_devices) != len(all_devices):
+        print(f'    Omitted {len(all_devices) - len(valid_devices)} device(s) with invalid MAC addresses')
+    all_devices = valid_devices
 
     # Get Uptime
     monotonic_time = monotonic()
